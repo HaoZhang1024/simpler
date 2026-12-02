@@ -522,6 +522,10 @@ explicit observer waits, so it does not promise an immediately nonblocking
 `wait`. It neither delivers Program outputs nor proves physical
 reclamation is safe on a failed/abandoned host future. Program host-readable
 publication follows explicit observation and successful required tensor copyback.
+When a stopped run is waiting for URMA completions, a successful stream probe
+can precede the device result read. After the last CQE arrives, a finite
+`wait(timeout)` uses its remaining budget to read that result. If the read is
+still pending, the caller can wait again on the same handle.
 Hierarchical L3 `done` remains result-terminal rather than this L2 physical-progress query.
 The chip child is the single owner of mailbox admission and native lane progress.
 A parent's observation request is sticky, not a command to block the child:
@@ -534,6 +538,9 @@ one Event's time is not charged to the next. Repeated polls do not renew a
 pending operation's budget. At expiry, the runtime queries the actual Event
 wait verdict with a bounded positive SDK wait; it does not fabricate an SDK
 error or assert physical END. Ordinary pending progress is nonblocking.
+While a stopped run awaits URMA retirement, the child gives each stream probe
+a bounded turn and returns to the mailbox. An ordinary control request can
+receive its reply while that probe remains pending.
 When observation fails, the lane retains the runtime error, poisons admission
 and enters the existing native error/finalization path without Program output
 delivery. Failed cleanup retains its native ownership.

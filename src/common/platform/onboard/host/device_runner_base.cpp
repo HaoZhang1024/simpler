@@ -619,6 +619,14 @@ void DeviceRunnerBase::release_caller_buffers(uint64_t identity, bool keep) {
     caller_device_buffers_.release(identity, keep);
 }
 
+void DeviceRunnerBase::retain_caller_buffers_retryable(uint64_t identity, uint64_t run_epoch) {
+    caller_device_buffers_.retain_retryable(identity, run_epoch);
+}
+
+void DeviceRunnerBase::settle_retained_caller_buffers(uint64_t identity, uint64_t run_epoch, bool proven_done) {
+    caller_device_buffers_.settle_retryable(identity, run_epoch, proven_done);
+}
+
 bool DeviceRunnerBase::retire_caller_buffer_carrier(const void *owner, const NativeRunIdentity &identity) {
     std::lock_guard<std::mutex> native_lock(native_run_mu_);
     const auto reserved =
@@ -2121,8 +2129,24 @@ int DeviceRunnerBase::recover_failed_close(int rc) {
         return rc;
     }
     mark_device_unusable(rc);
-    const int recovery_rc = finalize_impl();
+    const int recovery_rc = finalize_after_urma_scans();
     return recovery_rc != 0 ? recovery_rc : rc;
+}
+
+UrmaLaunchPermission
+DeviceRunnerBase::acquire_urma_launch_permission(uint64_t generation, const std::shared_ptr<UrmaScanThread> &scan) {
+    std::lock_guard lock(urma_scans_mutex_);
+    if (!can_accept_run() || generation != device_health_.generation()) return {};
+    if (!urma_launch_gate_) urma_launch_gate_ = std::make_shared<UrmaLaunchGate>();
+    if (scan) urma_launch_gate_->track(scan);
+    return urma_launch_gate_;
+}
+
+void DeviceRunnerBase::stop_urma_scans() {
+    std::lock_guard lock(urma_scans_mutex_);
+    if (!urma_launch_gate_) return;
+    urma_launch_gate_->stop_scans();
+    urma_launch_gate_.reset();
 }
 
 int DeviceRunnerBase::finalize() {
@@ -2134,6 +2158,12 @@ int DeviceRunnerBase::finalize() {
     if (device_id_ == -1) return finalize_unbound();
     const int rc = validate_current_context();
     if (rc != 0) return rc;
+    return finalize_after_urma_scans();
+}
+
+int DeviceRunnerBase::finalize_after_urma_scans() {
+    // Both fatal Program close and its immediate recovery can reset with a live carrier.
+    stop_urma_scans();
     return finalize_impl();
 }
 
@@ -3728,6 +3758,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // Host observations retire independently of the retained device targets.
     // Their backing is released with submission storage below.
     device_timing_armed_.fill(false);
+    stop_async_result_reader();
     if (abandon_device_resources) {
         std::lock_guard<std::mutex> lock(run_result_mu_);
         run_result_storage_.clear();
@@ -4029,40 +4060,46 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (execution_mode_latch().is_kernel() && !dfx.diagnostics_any()) return 0;
-    std::lock_guard<std::mutex> lock(run_result_mu_);
-    auto [it, inserted] = run_result_storage_.try_emplace(run_epoch);
-    RunResultStorage &storage = it->second;
-    if (inserted) {
-        storage.pipeline_slot = pipeline_slot;
-        bool free_failure = false;
-        const int acquire_rc = reported_pool_.acquire(
-            run_epoch, pipeline_slot, sizeof(NativeInvocationResultStorage), &storage.lease, &free_failure
-        );
-        if (acquire_rc != 0) {
-            // A nonnull output of a failed allocation stays owned by the pool
-            // and by this epoch, so the next prepare retries the checked free.
-            if (storage.lease.device_ptr == nullptr) run_result_storage_.erase(it);
-            // A failed free keeps its raw platform code in every mode; an
-            // allocation failure is the runtime's internal error in Program.
-            if (free_failure) return acquire_rc;
-            return execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
+    {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        auto [it, inserted] = run_result_storage_.try_emplace(run_epoch);
+        RunResultStorage &storage = it->second;
+        if (inserted) {
+            storage.pipeline_slot = pipeline_slot;
+            bool free_failure = false;
+            const int acquire_rc = reported_pool_.acquire(
+                run_epoch, pipeline_slot, sizeof(NativeInvocationResultStorage), &storage.lease, &free_failure
+            );
+            if (acquire_rc != 0) {
+                // A nonnull output of a failed allocation stays owned by the pool
+                // and by this epoch, so the next prepare retries the checked free.
+                if (storage.lease.device_ptr == nullptr) run_result_storage_.erase(it);
+                // A failed free keeps its raw platform code in every mode; an
+                // allocation failure is the runtime's internal error in Program.
+                if (free_failure) return acquire_rc;
+                return execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
+            }
+            storage.initialized = storage.lease.initialized;
+        } else if (storage.pipeline_slot != pipeline_slot) {
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
-        storage.initialized = storage.lease.initialized;
-    } else if (storage.pipeline_slot != pipeline_slot) {
-        return PTO_RUNTIME_ERR_INTERNAL;
+        if (!storage.initialized) {
+            // Cold initialization includes the independent replay-evidence tail.
+            // A reused idle region preserves that tail instead of clearing it.
+            const NativeInvocationResultStorage cold{};
+            const int rc =
+                rtMemcpy(storage.lease.device_ptr, sizeof(cold), &cold, sizeof(cold), RT_MEMCPY_HOST_TO_DEVICE);
+            if (rc != 0) return rc;
+            reported_pool_.mark_initialized(storage.lease);
+            storage.lease.initialized = true;
+            storage.initialized = true;
+        }
+        kernel_args.args.run_result_data_base = reinterpret_cast<uint64_t>(storage.lease.device_ptr);
+        kernel_args.args.run_result_epoch = run_epoch;
     }
-    if (!storage.initialized) {
-        // Cold initialization includes the independent replay-evidence tail.
-        // A reused idle region preserves that tail instead of clearing it.
-        const NativeInvocationResultStorage cold{};
-        const int rc = rtMemcpy(storage.lease.device_ptr, sizeof(cold), &cold, sizeof(cold), RT_MEMCPY_HOST_TO_DEVICE);
-        if (rc != 0) return rc;
-        reported_pool_.mark_initialized(storage.lease);
-        storage.lease.initialized = true;
-        storage.initialized = true;
-    }
-    kernel_args.args.run_result_data_base = reinterpret_cast<uint64_t>(storage.lease.device_ptr);
-    kernel_args.args.run_result_epoch = run_epoch;
+    // Pre-start the reader in owned Program mode outside bounded wait paths so A5 context binding
+    // never exceeds wait(timeout); borrowed Kernel mode must not eagerly spawn an rtSetDevice thread.
+    if (!execution_mode_latch().is_kernel()) (void)ensure_async_result_reader_started();
     return 0;
 }
 
@@ -4141,6 +4178,7 @@ DeviceRunnerBase::result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_s
     snapshot.initialized = it->second.initialized;
     snapshot.retain_evidence = it->second.retain_evidence;
     snapshot.evidence_observed = it->second.evidence_observed;
+    snapshot.release_error = it->second.release_error;
     snapshot.observed_evidence = it->second.observed_evidence;
     return snapshot;
 }
@@ -4170,6 +4208,7 @@ int DeviceRunnerBase::read_result_evidence(RunResultStorage &storage) {
     last_observed_result_region_.initialized = storage.initialized;
     last_observed_result_region_.retain_evidence = storage.retain_evidence;
     last_observed_result_region_.evidence_observed = true;
+    last_observed_result_region_.release_error = storage.release_error;
     last_observed_result_region_.observed_evidence = storage.observed_evidence;
     if (storage.observed_evidence.kind != NativeInvocationEvidence::Kind::None) {
         LOG_ERROR(
@@ -4187,24 +4226,314 @@ int DeviceRunnerBase::finish_result_release(RunResultStorage &storage) {
     // before the pool reuses or frees the allocation. A failed read keeps the
     // epoch and its region for the caller's retry.
     const int evidence_rc = read_result_evidence(storage);
-    if (evidence_rc != 0) return evidence_rc;
+    if (evidence_rc != 0) {
+        storage.release_error = evidence_rc;
+        return evidence_rc;
+    }
     // A poisoned driver admits no per-resource free. The context retains the
     // region until its verified reset or terminal quarantine path.
     if (!can_accept_run()) return 0;
     // Cache ordinary sequential results. A diagnostic window finishes its own allocation.
     const int rc = reported_pool_.release(storage.lease, true, !storage.retain_evidence);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        storage.release_error = rc;
+        last_observed_result_region_.found = true;
+        last_observed_result_region_.device_ptr = storage.lease.device_ptr;
+        last_observed_result_region_.initialized = storage.initialized;
+        last_observed_result_region_.retain_evidence = storage.retain_evidence;
+        last_observed_result_region_.evidence_observed = storage.evidence_observed;
+        last_observed_result_region_.release_error = rc;
+        last_observed_result_region_.observed_evidence = storage.observed_evidence;
+        return rc;
+    }
     run_result_storage_.erase(storage.lease.run_epoch);
     return 0;
 }
 
 int DeviceRunnerBase::release_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool last_use_proved) {
-    std::lock_guard<std::mutex> lock(run_result_mu_);
-    const auto it = run_result_storage_.find(run_epoch);
-    if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return 0;
-    if (!last_use_proved) return 0;
-    RunResultStorage &storage = it->second;
-    return finish_result_release(storage);
+    if (last_use_proved) wait_async_result_read_epoch(run_epoch);
+    int rc = 0;
+    {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        const auto it = run_result_storage_.find(run_epoch);
+        if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return 0;
+        if (!last_use_proved) return 0;
+        RunResultStorage &storage = it->second;
+        rc = finish_result_release(storage);
+    }
+    std::lock_guard<std::mutex> reader_lock(async_result_reader_.mu);
+    for (auto &entry : async_result_reader_.completed) {
+        if (entry.epoch == run_epoch) {
+            entry.epoch = 0;
+            entry.rc = 0;
+        }
+    }
+    return rc;
+}
+
+DeviceRunnerBase::~DeviceRunnerBase() { stop_async_result_reader(); }
+
+void DeviceRunnerBase::wait_async_result_read_epoch(uint64_t run_epoch) {
+    std::unique_lock<std::mutex> lk(async_result_reader_.mu);
+    async_result_reader_.cv.wait(lk, [&] {
+        return !async_result_reader_.in_flight || async_result_reader_.active_epoch != run_epoch;
+    });
+}
+
+void DeviceRunnerBase::run_async_result_reader_start() {
+    std::thread worker;
+    try {
+        worker = create_thread([this] {
+            for (;;) {
+                uint32_t slot = 0;
+                uint64_t epoch = 0;
+                {
+                    std::unique_lock<std::mutex> worker_lk(async_result_reader_.mu);
+                    async_result_reader_.cv.wait(worker_lk, [&] {
+                        return async_result_reader_.stopping || async_result_reader_.in_flight;
+                    });
+                    if (async_result_reader_.stopping && !async_result_reader_.in_flight) return;
+                    slot = async_result_reader_.active_slot;
+                    epoch = async_result_reader_.active_epoch;
+                }
+                int rc = PTO_RUNTIME_ERR_INTERNAL;
+                try {
+                    rc = read_device_run_result(slot, epoch, /*failure_only=*/true);
+                } catch (...) {
+                    rc = PTO_RUNTIME_ERR_INTERNAL;
+                }
+                {
+                    std::lock_guard<std::mutex> worker_lk(async_result_reader_.mu);
+                    bool updated = false;
+                    for (auto &entry : async_result_reader_.completed) {
+                        if (entry.epoch == epoch) {
+                            entry.rc = rc;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated) {
+                        async_result_reader_.completed[async_result_reader_.next_completed_slot] = {epoch, rc};
+                        async_result_reader_.next_completed_slot =
+                            (async_result_reader_.next_completed_slot + 1) % AsyncResultReaderState::kCompletedSlots;
+                    }
+                    async_result_reader_.in_flight = false;
+                }
+                async_result_reader_.cv.notify_all();
+            }
+        });
+    } catch (...) {}
+
+    std::unique_lock<std::mutex> lk(async_result_reader_.mu);
+    if (async_result_reader_.stopping) {
+        lk.unlock();
+        async_result_reader_.cv.notify_all();
+        if (worker.joinable()) {
+            try {
+                worker.join();
+            } catch (...) {}
+        }
+        lk.lock();
+        async_result_reader_.starting = false;
+        lk.unlock();
+        async_result_reader_.cv.notify_all();
+        return;
+    }
+    if (worker.joinable()) async_result_reader_.worker = std::move(worker);
+    async_result_reader_.starting = false;
+    lk.unlock();
+    async_result_reader_.cv.notify_all();
+}
+
+bool DeviceRunnerBase::ensure_async_result_reader_started() {
+    std::thread stale_starter;
+    {
+        std::unique_lock<std::mutex> lk(async_result_reader_.mu);
+        async_result_reader_.cv.wait(lk, [this] {
+            return !async_result_reader_.starting || async_result_reader_.stopping;
+        });
+        if (async_result_reader_.stopping) return false;
+        if (async_result_reader_.worker.joinable()) return true;
+        stale_starter = std::move(async_result_reader_.starter);
+        async_result_reader_.starting = true;
+    }
+    if (stale_starter.joinable()) {
+        try {
+            stale_starter.join();
+        } catch (...) {}
+        std::unique_lock<std::mutex> lk(async_result_reader_.mu);
+        if (async_result_reader_.stopping) {
+            async_result_reader_.starting = false;
+            lk.unlock();
+            async_result_reader_.cv.notify_all();
+            return false;
+        }
+    }
+    run_async_result_reader_start();
+    std::lock_guard<std::mutex> lk(async_result_reader_.mu);
+    return async_result_reader_.worker.joinable();
+}
+
+void DeviceRunnerBase::stop_async_result_reader() noexcept {
+    std::thread starter;
+    std::thread worker;
+    {
+        std::unique_lock<std::mutex> lock(async_result_reader_.mu);
+        async_result_reader_.stopping = true;
+        async_result_reader_.cv.notify_all();
+        async_result_reader_.cv.wait(lock, [this] {
+            return !async_result_reader_.starting;
+        });
+        starter = std::move(async_result_reader_.starter);
+        worker = std::move(async_result_reader_.worker);
+    }
+    async_result_reader_.cv.notify_all();
+    if (starter.joinable()) {
+        try {
+            starter.join();
+        } catch (...) {}
+    }
+    if (worker.joinable()) {
+        try {
+            worker.join();
+        } catch (...) {}
+    }
+    std::lock_guard<std::mutex> lock(async_result_reader_.mu);
+    async_result_reader_.stopping = false;
+    async_result_reader_.in_flight = false;
+    async_result_reader_.active_slot = 0;
+    async_result_reader_.active_epoch = 0;
+    async_result_reader_.completed = {};
+    async_result_reader_.next_completed_slot = 0;
+}
+
+int DeviceRunnerBase::read_device_run_result_bounded(uint32_t pipeline_slot, uint64_t run_epoch, int timeout_ms) {
+    const auto decided_or_absent = [&]() {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        const auto it = run_result_storage_.find(run_epoch);
+        if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return true;
+        if (!it->second.initialized) return true;
+        return it->second.read == RunRecordRead::Ok &&
+               device_run_result_terminal(it->second.region, run_epoch).state != DeviceRunTerminalState::Undecided;
+    };
+    const auto take_completed_locked = [&](int &rc_out) {
+        if (async_result_reader_.in_flight && async_result_reader_.active_epoch == run_epoch) return false;
+        for (auto &entry : async_result_reader_.completed) {
+            if (entry.epoch == run_epoch) {
+                rc_out = entry.rc;
+                entry.epoch = 0;
+                entry.rc = 0;
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto await_epoch_done_locked = [&](std::unique_lock<std::mutex> &lk,
+                                             std::chrono::steady_clock::time_point deadline) {
+        return async_result_reader_.cv.wait_until(lk, deadline, [&] {
+            return async_result_reader_.stopping || !async_result_reader_.in_flight ||
+                   async_result_reader_.active_epoch != run_epoch;
+        }) && !async_result_reader_.stopping;
+    };
+    const auto await_idle_locked = [&](std::unique_lock<std::mutex> &lk,
+                                       std::chrono::steady_clock::time_point deadline) {
+        return async_result_reader_.cv.wait_until(lk, deadline, [&] {
+            return !async_result_reader_.in_flight || async_result_reader_.stopping;
+        }) && !async_result_reader_.stopping;
+    };
+    if (decided_or_absent()) {
+        std::lock_guard<std::mutex> lk(async_result_reader_.mu);
+        int ignored = 0;
+        (void)take_completed_locked(ignored);
+        return 0;
+    }
+
+    if (timeout_ms < 0) {
+        {
+            std::unique_lock<std::mutex> lk(async_result_reader_.mu);
+            async_result_reader_.cv.wait(lk, [&] {
+                return !async_result_reader_.in_flight || async_result_reader_.active_epoch != run_epoch;
+            });
+            int rc = 0;
+            if (take_completed_locked(rc) && rc == 0) return 0;
+        }
+        return read_device_run_result(pipeline_slot, run_epoch, /*failure_only=*/true);
+    }
+
+    if (timeout_ms == 0) {
+        std::lock_guard<std::mutex> lk(async_result_reader_.mu);
+        int rc = 0;
+        return take_completed_locked(rc) ? rc : SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lk(async_result_reader_.mu);
+    for (;;) {
+        if (async_result_reader_.stopping) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+        int cached_rc = 0;
+        if (take_completed_locked(cached_rc) && cached_rc == 0) return 0;
+        if (async_result_reader_.in_flight) {
+            if (async_result_reader_.active_epoch == run_epoch) {
+                if (!await_epoch_done_locked(lk, deadline)) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                int rc = 0;
+                return take_completed_locked(rc) ? rc : SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+            }
+            if (!await_idle_locked(lk, deadline)) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+            continue;
+        }
+        if (!async_result_reader_.worker.joinable()) {
+            if (!async_result_reader_.starting) {
+                std::thread stale_starter = std::move(async_result_reader_.starter);
+                async_result_reader_.starting = true;
+                if (stale_starter.joinable()) {
+                    lk.unlock();
+                    try {
+                        stale_starter.join();
+                    } catch (...) {}
+                    lk.lock();
+                    if (async_result_reader_.stopping) {
+                        async_result_reader_.starting = false;
+                        lk.unlock();
+                        async_result_reader_.cv.notify_all();
+                        return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                    }
+                }
+                try {
+                    // Create and store starter while holding mu so the background start cannot
+                    // clear starting before another waiter or stop_async_result_reader observes it.
+                    async_result_reader_.starter = std::thread([this] {
+                        run_async_result_reader_start();
+                    });
+                } catch (...) {
+                    async_result_reader_.starting = false;
+                    lk.unlock();
+                    async_result_reader_.cv.notify_all();
+                    return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                }
+            }
+            if (!async_result_reader_.cv.wait_until(lk, deadline, [this] {
+                    return !async_result_reader_.starting || async_result_reader_.stopping;
+                })) {
+                return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+            }
+            if (async_result_reader_.stopping || !async_result_reader_.worker.joinable())
+                return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+            continue;
+        }
+        for (auto &entry : async_result_reader_.completed) {
+            if (entry.epoch == run_epoch) {
+                entry.epoch = 0;
+                entry.rc = 0;
+            }
+        }
+        async_result_reader_.active_slot = pipeline_slot;
+        async_result_reader_.active_epoch = run_epoch;
+        async_result_reader_.in_flight = true;
+        async_result_reader_.cv.notify_all();
+        if (!await_epoch_done_locked(lk, deadline)) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+        int rc = 0;
+        return take_completed_locked(rc) ? rc : SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    }
 }
 
 RunRecordRead DeviceRunnerBase::device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const {
@@ -4324,15 +4653,27 @@ void DeviceRunnerBase::activate_launch_shape(const Runtime &runtime) {
 }
 
 int DeviceRunnerBase::sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicore_stream) {
+    return sync_stream_pair_with_timeout(
+        aicpu_stream, aicore_stream, timeout_config_.stream_sync_timeout_ms, /*log_timeout_as_error=*/true
+    );
+}
+
+int DeviceRunnerBase::sync_stream_pair_with_timeout(
+    rtStream_t aicpu_stream, rtStream_t aicore_stream, int timeout_ms, bool log_timeout_as_error
+) {
+    const auto deadline = timeout_ms > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms) :
+                                           std::chrono::steady_clock::time_point{};
     LOG_INFO("=== aclrtSynchronizeStreamWithTimeout AICPU stream ===");
-    int rc = aclrtSynchronizeStreamWithTimeout(aicpu_stream, timeout_config_.stream_sync_timeout_ms);
-    trace_stream_return("AICPU", aicpu_stream, rc, timeout_config_.stream_sync_timeout_ms);
+    int rc = aclrtSynchronizeStreamWithTimeout(aicpu_stream, timeout_ms);
+    trace_stream_return("AICPU", aicpu_stream, rc, timeout_ms);
     if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
-        LOG_ERROR(
-            "Stream sync timeout: stream=AICPU timeout_ms=%d device_id=%d block_dim=%d",
-            timeout_config_.stream_sync_timeout_ms, device_id_, block_dim_
-        );
-        ACL_LOG_ERROR_DETAIL(rc);
+        if (log_timeout_as_error) {
+            LOG_ERROR(
+                "Stream sync timeout: stream=AICPU timeout_ms=%d device_id=%d block_dim=%d", timeout_ms, device_id_,
+                block_dim_
+            );
+            ACL_LOG_ERROR_DETAIL(rc);
+        }
         return rc;
     }
     if (rc != 0) {
@@ -4341,15 +4682,35 @@ int DeviceRunnerBase::sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicor
         return rc;
     }
 
-    LOG_INFO("=== aclrtSynchronizeStreamWithTimeout AICore stream ===");
-    rc = aclrtSynchronizeStreamWithTimeout(aicore_stream, timeout_config_.stream_sync_timeout_ms);
-    trace_stream_return("AICore", aicore_stream, rc, timeout_config_.stream_sync_timeout_ms);
-    if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
-        LOG_ERROR(
-            "Stream sync timeout: stream=AICore timeout_ms=%d device_id=%d block_dim=%d",
-            timeout_config_.stream_sync_timeout_ms, device_id_, block_dim_
+    int aicore_timeout_ms = timeout_ms;
+    if (timeout_ms > 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            if (log_timeout_as_error) {
+                LOG_ERROR(
+                    "Stream sync timeout: stream=AICore timeout_ms=%d device_id=%d block_dim=%d", 0, device_id_,
+                    block_dim_
+                );
+                ACL_LOG_ERROR_DETAIL(ACL_ERROR_RT_STREAM_SYNC_TIMEOUT);
+            }
+            return ACL_ERROR_RT_STREAM_SYNC_TIMEOUT;
+        }
+        aicore_timeout_ms = static_cast<int>(
+            std::min<int64_t>(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count(), timeout_ms)
         );
-        ACL_LOG_ERROR_DETAIL(rc);
+    }
+
+    LOG_INFO("=== aclrtSynchronizeStreamWithTimeout AICore stream ===");
+    rc = aclrtSynchronizeStreamWithTimeout(aicore_stream, aicore_timeout_ms);
+    trace_stream_return("AICore", aicore_stream, rc, aicore_timeout_ms);
+    if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
+        if (log_timeout_as_error) {
+            LOG_ERROR(
+                "Stream sync timeout: stream=AICore timeout_ms=%d device_id=%d block_dim=%d", aicore_timeout_ms,
+                device_id_, block_dim_
+            );
+            ACL_LOG_ERROR_DETAIL(rc);
+        }
         return rc;
     }
     if (rc != 0) {
@@ -5026,6 +5387,51 @@ std::optional<int> DeviceRunnerBase::progress_execution_proofs(ActiveExecution &
     return advance_execution_proofs(active, true);
 }
 
+int DeviceRunnerBase::query_execution_error_nonblocking(const ActiveExecution &active) {
+    if (active.prepared == nullptr) return 0;
+    PreparedExecution &prepared = *active.prepared;
+    if (!prepared.physical_complete || !prepared.streams.ready()) return 0;
+    const int stream_rc = query_stream_pair_error(prepared.streams.aicpu, prepared.streams.aicore);
+    if (stream_rc != 0) {
+        if (prepared.observed_stream_verdict == 0) prepared.observed_stream_verdict = stream_rc;
+        return stream_rc;
+    }
+    const DeviceRunTerminal terminal = device_run_terminal(prepared.pipeline_slot, prepared.identity.run_epoch);
+    if (terminal.state == DeviceRunTerminalState::Failed && terminal.code != 0) return terminal.code;
+    return 0;
+}
+
+int DeviceRunnerBase::observe_stopped_execution_verdict(ActiveExecution &active, int timeout_ms, bool *probed) {
+    if (probed != nullptr) *probed = false;
+    if (active.prepared == nullptr) return 0;
+    PreparedExecution &prepared = *active.prepared;
+    if (prepared.observed_stream_verdict != 0) return prepared.observed_stream_verdict;
+    if (!prepared.physical_complete || !prepared.streams.ready()) return 0;
+    const int nonblocking = query_execution_error_nonblocking(active);
+    if (nonblocking != 0) return nonblocking;
+    if (timeout_ms == 0) return 0;
+    if (timeout_ms < 0) {
+        if (probed != nullptr) *probed = true;
+        const int rc = wait_run_fence(prepared);
+        if (rc != 0 && prepared.observed_stream_verdict == 0) prepared.observed_stream_verdict = rc;
+        return rc;
+    }
+    const int runtime_budget = timeout_config_.stream_sync_timeout_ms;
+    const bool caller_capped = runtime_budget < 0 || timeout_ms < runtime_budget;
+    const int effective_timeout = caller_capped ? timeout_ms : runtime_budget;
+    const int rc = sync_stream_pair_with_timeout(
+        prepared.streams.aicpu, prepared.streams.aicore, effective_timeout, !caller_capped
+    );
+    if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT && caller_capped) return 0;
+    if (probed != nullptr) *probed = true;
+    if (rc == 0) {
+        prepared.physical_complete = true;
+    } else if (prepared.observed_stream_verdict == 0) {
+        prepared.observed_stream_verdict = rc;
+    }
+    return rc;
+}
+
 std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &active, bool cooperative) {
     if (active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     PreparedExecution &prepared = *active.prepared;
@@ -5063,6 +5469,7 @@ int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
     // pair. A late explicit observer deliberately has stream-wide scope.
     const int rc = sync_stream_pair(prepared.streams.aicpu, prepared.streams.aicore);
     if (rc == 0) prepared.physical_complete = true;
+    else if (prepared.observed_stream_verdict == 0) prepared.observed_stream_verdict = rc;
     // A nonzero stream result is not last-use proof. Preserve an independent
     // event proof already acquired by automatic progress, or query it now.
     bool polled = false;

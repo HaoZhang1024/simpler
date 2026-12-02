@@ -41,7 +41,9 @@
 
 #include <runtime/rt.h>
 
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -77,6 +79,7 @@
 #include "host/diagnostic_credit_signal.h"
 #include "host/device_fault_monitor.h"
 #include "host/device_health_state.h"
+#include "platform_comm/urma_run_lease.h"
 #include "host/dfx_run_config.h"
 #include "host/caller_device_buffers.h"
 #include "host/child_memory_host_view.h"
@@ -144,7 +147,7 @@ public:
     // Public virtual dtor so the shared c_api can `delete` a polymorphic
     // `DeviceRunnerBase *` (the `destroy_device_context` entrypoint). Each
     // arch's `DeviceRunner` defaults this through the compiler-generated dtor.
-    virtual ~DeviceRunnerBase() = default;
+    virtual ~DeviceRunnerBase();
     DeviceRunnerBase(const DeviceRunnerBase &) = delete;
     DeviceRunnerBase &operator=(const DeviceRunnerBase &) = delete;
     DeviceRunnerBase(DeviceRunnerBase &&) = delete;
@@ -535,6 +538,12 @@ public:
     /** Drop `identity`'s borrow, or keep it for good when its last consumer is unproven. */
     void release_caller_buffers(uint64_t identity, bool keep);
 
+    /** Retain active borrows and declarations under a run epoch while teardown is pending. */
+    void retain_caller_buffers_retryable(uint64_t identity, uint64_t run_epoch);
+
+    /** Drop or permanently quarantine one epoch-bound borrow retention. */
+    void settle_retained_caller_buffers(uint64_t identity, uint64_t run_epoch, bool proven_done);
+
     bool register_domain_buffer_owner(
         uint64_t session, uint64_t allocation, const CallerDeviceBuffers::Span *spans, std::size_t count
     ) {
@@ -549,17 +558,24 @@ public:
         return caller_device_buffers_.begin_domain_session_release(session);
     }
 
-    bool finish_domain_session_release(uint64_t session, bool confirmed) {
-        return caller_device_buffers_.finish_domain_session_release(session, confirmed);
+    bool finish_domain_session_release(uint64_t session, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_session_release(session);
+        return caller_device_buffers_.finish_domain_session_release(
+            session, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED
+        );
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
         return caller_device_buffers_.begin_domain_release(session, allocation);
     }
 
-    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, bool confirmed) {
-        return confirmed ? caller_device_buffers_.finish_domain_release(session, allocation) :
-                           caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_release(session, allocation);
+        return outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED ?
+                   caller_device_buffers_.finish_domain_release(session, allocation) :
+                   caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
     }
 
     /** Detach only the exact currently reserved capture carrier from its retained references. */
@@ -1282,6 +1298,14 @@ public:
      * transfer happened.
      */
     int read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool failure_only = false);
+    // Bounded failure-only read of a stopped run's result record.
+    // timeout_ms < 0: unbounded (joins any in-flight async read for this epoch, else reads synchronously).
+    // timeout_ms == 0: non-blocking; consumes a completed async read or already-decided storage, else returns
+    //                  SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE with no new D2H transfer.
+    // timeout_ms > 0: runs failure-only read on a runner-owned worker thread and waits up to timeout_ms;
+    //                 returns SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE if still in flight at deadline, 0 if the
+    //                 read succeeded, or the non-zero D2H error code on copy failure.
+    int read_device_run_result_bounded(uint32_t pipeline_slot, uint64_t run_epoch, int timeout_ms);
     int release_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool last_use_proved);
 
     /**
@@ -1307,7 +1331,8 @@ public:
      */
     RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
     int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
-    int peer_cancel_wait_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
     /**
      * The boundary completion this run's own drain or poll observed, or
@@ -1596,6 +1621,11 @@ public:
      */
     virtual bool can_accept_run() const = 0;
 
+    const std::shared_ptr<UrmaCommContext> &urma_comm_context() const { return urma_comm_; }
+
+    UrmaLaunchPermission
+    acquire_urma_launch_permission(uint64_t generation, const std::shared_ptr<UrmaScanThread> &scan);
+
     /**
      * Whether the shared c_api may admit a new run on this runner.
      *
@@ -1691,6 +1721,7 @@ public:
             joinable_boundary(other.joinable_boundary),
             join(other.join),
             physical_complete(other.physical_complete),
+            observed_stream_verdict(other.observed_stream_verdict),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode),
             aicpu_fault_watch(std::exchange(other.aicpu_fault_watch, false)),
@@ -1764,6 +1795,7 @@ public:
          */
         NativeRunJoin join{};
         bool physical_complete{false};
+        int observed_stream_verdict{0};
         int retirement_diagnostics_rc{0};
         uint32_t scheduler_runtime_mode{0};
         bool aicpu_fault_watch{false};
@@ -1978,6 +2010,12 @@ public:
     // the subsequent execution and workspace retirement as one sequence.
     virtual int wait_execution_proofs(ActiveExecution &active);
     virtual std::optional<int> progress_execution_proofs(ActiveExecution &active);
+    // Nonblocking observation of a terminal execution error after boundaries
+    // complete. Never calls aclrtSynchronize* or blocking D2H copies.
+    virtual int query_execution_error_nonblocking(const ActiveExecution &active);
+    // Stream-pair verdict probe once physical boundaries have stopped; never
+    // runs device-wide reset/recovery or D2H output delivery.
+    virtual int observe_stopped_execution_verdict(ActiveExecution &active, int timeout_ms, bool *probed = nullptr);
 
     /**
      * Observe the actual streams, publish any remaining DFX, and retire proved
@@ -2301,6 +2339,14 @@ protected:
     // base pointer safely.
     DeviceRunnerBase();
 
+    // Publish quarantine after fencing every in-progress enqueue. Admission takes the same lock.
+    template <typename MarkUnusable>
+    void revoke_urma_launches_and_mark(MarkUnusable mark) {
+        std::lock_guard lock(urma_scans_mutex_);
+        if (urma_launch_gate_) urma_launch_gate_->revoke();
+        mark();
+    }
+    void stop_urma_scans();
     virtual int finalize_impl() = 0;
     // A failed device bind can still leave a process-level SDK reference.
     virtual int finalize_unbound() { return 0; }
@@ -2555,6 +2601,9 @@ protected:
      * device's verdict with once completion is settled.
      */
     int sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicore_stream);
+    int sync_stream_pair_with_timeout(
+        rtStream_t aicpu_stream, rtStream_t aicore_stream, int timeout_ms, bool log_timeout_as_error = true
+    );
 
     // ---- Per-run completion fences ---------------------------------------
     //
@@ -3088,6 +3137,10 @@ protected:
         NativeRunPreparationState preparation_state{NativeRunPreparationState::Preparing};
         NativeRunIdentity identity{};
     };
+    int finalize_after_urma_scans();
+    const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
+    std::mutex urma_scans_mutex_;
+    std::shared_ptr<UrmaLaunchGate> urma_launch_gate_;
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
     struct NativeRunObservation {
@@ -3519,6 +3572,7 @@ protected:
         DeviceRunResultRegion region{};
         RunRecordRead read{RunRecordRead::NotAttempted};
         int transfer_rc{0};
+        int release_error{0};
         bool initialized{false};
         bool retain_evidence{false};
         bool evidence_observed{false};
@@ -3597,6 +3651,7 @@ protected:
         bool initialized{false};
         bool retain_evidence{false};
         bool evidence_observed{false};
+        int release_error{0};
         NativeInvocationEvidence::Snapshot observed_evidence{};
     };
     ResultRegionSnapshot result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_slot) const;
@@ -3611,11 +3666,35 @@ protected:
     void set_result_retain_evidence(uint64_t run_epoch, uint32_t pipeline_slot);
 
 private:
+    struct AsyncResultReaderState {
+        struct CompletedRead {
+            uint64_t epoch{0};
+            int rc{0};
+        };
+        static constexpr size_t kCompletedSlots = 8;
+
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread starter;
+        std::thread worker;
+        bool starting{false};
+        bool stopping{false};
+        bool in_flight{false};
+        uint32_t active_slot{0};
+        uint64_t active_epoch{0};
+        std::array<CompletedRead, kCompletedSlots> completed{};
+        size_t next_completed_slot{0};
+    };
+    void wait_async_result_read_epoch(uint64_t run_epoch);
+    void run_async_result_reader_start();
+    bool ensure_async_result_reader_started();
+    void stop_async_result_reader() noexcept;
     int prepare_submission_slot_resources(uint32_t pipeline_slot);
     // Called under run_result_mu_; no-op when the epoch has no unread evidence.
     int read_result_evidence(RunResultStorage &storage);
     // Called under run_result_mu_; releases the pool region once every lease
     // has ended and the evidence has been read.
     int finish_result_release(RunResultStorage &storage);
+    AsyncResultReaderState async_result_reader_;
     ResultRegionSnapshot last_observed_result_region_;
 };
